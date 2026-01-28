@@ -17,11 +17,18 @@ const Sales = () => {
   const [sales, setSales] = useState([])
   const [isCameraOpen, setIsCameraOpen] = useState(false)
   const [stream, setStream] = useState(null)
+  const [cameraStatus, setCameraStatus] = useState({ state: 'idle', message: '' }) // idle | starting | ready | error
   const videoRef = useRef(null)
   const canvasRef = useRef(null)
 
   useEffect(() => {
     loadSales()
+    return () => {
+      // cleanup if user navigates away while camera is open
+      try {
+        if (stream) stream.getTracks().forEach(t => t.stop())
+      } catch (_) {}
+    }
   }, [])
 
   const loadSales = () => {
@@ -29,18 +36,86 @@ const Sales = () => {
   }
 
   const startCamera = async () => {
+    // On mobile, camera requires a secure context (HTTPS). HTTP over LAN will not work.
+    if (!window.isSecureContext) {
+      alert('الكاميرا لا تعمل عبر HTTP على الموبايل. لازم تفتح الموقع عبر HTTPS (مثلاً بعد النشر على Vercel/Netlify).')
+      return
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      alert('المتصفح لا يدعم تشغيل الكاميرا (getUserMedia). جرب Google Chrome.')
+      return
+    }
+
     try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia({ 
-        video: { facingMode: 'environment' } 
-      })
-      setStream(mediaStream)
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream
-        setIsCameraOpen(true)
+      // Open modal first so the <video> exists and user gesture is preserved
+      setIsCameraOpen(true)
+      setCameraStatus({ state: 'starting', message: 'جاري تشغيل الكاميرا…' })
+
+      // Wait a tick for modal/video to mount
+      await new Promise((r) => setTimeout(r, 0))
+
+      // Prefer back camera, but fallback if device/browser rejects the constraint
+      const tryConstraints = [
+        { video: { facingMode: { ideal: 'environment' } }, audio: false },
+        { video: { facingMode: 'environment' }, audio: false },
+        { video: true, audio: false }
+      ]
+
+      let mediaStream = null
+      let lastError = null
+      for (const constraints of tryConstraints) {
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia(constraints)
+          break
+        } catch (e) {
+          lastError = e
+        }
       }
+
+      if (!mediaStream) throw lastError || new Error('getUserMedia failed')
+
+      setStream(mediaStream)
+      // Ensure video element exists (some devices mount slowly)
+      const start = Date.now()
+      while (!videoRef.current && Date.now() - start < 1500) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((r) => setTimeout(r, 50))
+      }
+
+      if (!videoRef.current) {
+        throw new Error('Video element not mounted')
+      }
+
+      // iOS/Android: autoplay quirks – muted helps
+      videoRef.current.muted = true
+      videoRef.current.playsInline = true
+      videoRef.current.autoplay = true
+      videoRef.current.srcObject = mediaStream
+
+      // Some browsers need an explicit play() call
+      await videoRef.current.play()
+      setCameraStatus({ state: 'ready', message: '' })
     } catch (error) {
       console.error('Error accessing camera:', error)
-      alert('تعذر الوصول إلى الكاميرا. يرجى التحقق من الصلاحيات.')
+
+      // Give a more helpful message
+      const name = error?.name || ''
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setCameraStatus({ state: 'error', message: 'الإذن مرفوض. افتح إعدادات الموقع في المتصفح واسمح للكاميرا ثم جرّب.' })
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setCameraStatus({ state: 'error', message: 'لم يتم العثور على كاميرا على هذا الجهاز.' })
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        setCameraStatus({ state: 'error', message: 'الكاميرا مشغولة بتطبيق آخر. اقفل أي تطبيق بيستخدم الكاميرا ثم جرّب.' })
+      } else {
+        setCameraStatus({ state: 'error', message: `تعذر تشغيل الكاميرا. (${name || 'UnknownError'}) ${error?.message || ''}`.trim() })
+      }
+
+      // Keep modal open to show the error, but stop any partial stream
+      try {
+        if (stream) stream.getTracks().forEach((t) => t.stop())
+      } catch (_) {}
+      setStream(null)
     }
   }
 
@@ -49,7 +124,13 @@ const Sales = () => {
       stream.getTracks().forEach(track => track.stop())
       setStream(null)
     }
+    if (videoRef.current) {
+      try {
+        videoRef.current.srcObject = null
+      } catch (_) {}
+    }
     setIsCameraOpen(false)
+    setCameraStatus({ state: 'idle', message: '' })
   }
 
   const capturePhoto = () => {
@@ -97,6 +178,7 @@ const Sales = () => {
 
     const sale = {
       productName: formData.productName,
+      category: formData.category || '',
       price: parseFloat(formData.price),
       quantity: parseInt(formData.quantity) || 1,
       serialNumber: formData.serialNumber || `SN-${Date.now()}`,
@@ -361,14 +443,32 @@ const Sales = () => {
                 ref={videoRef}
                 autoPlay
                 playsInline
+                muted
                 className="w-full h-auto"
               />
               <canvas ref={canvasRef} className="hidden" />
             </div>
+
+            {cameraStatus.state === 'starting' && (
+              <div className="text-sm text-gray-300 mb-4">
+                {cameraStatus.message}
+              </div>
+            )}
+
+            {cameraStatus.state === 'error' && (
+              <div className="text-sm bg-red-500/10 border border-red-500/30 text-red-200 rounded-lg p-3 mb-4">
+                <div className="font-bold mb-1">مشكلة في تشغيل الكاميرا</div>
+                <div className="opacity-90">{cameraStatus.message}</div>
+                <div className="opacity-70 mt-2">
+                  جرّب: Chrome — تأكد إن إذن الكاميرا Allow — اقفل أي تطبيق فاتح الكاميرا — ثم اضغط \"التقاط\" مرة أخرى.
+                </div>
+              </div>
+            )}
             
             <div className="flex gap-4">
               <button
                 onClick={capturePhoto}
+                disabled={cameraStatus.state !== 'ready'}
                 className="flex-1 bg-gradient-to-r from-neon-blue to-cyan-600 text-white font-bold py-3 rounded-xl hover:shadow-lg hover:shadow-neon-blue/50 transition"
               >
                 <div className="flex items-center justify-center gap-2">
